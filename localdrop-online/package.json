@@ -1,0 +1,10 @@
+{
+  "name": "localdrop-online",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Transfer file antar-perangkat satu jaringan lewat satu website (WebRTC P2P)",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=18" },
+  "dependencies": { "ws": "^8.18.0" }
+}

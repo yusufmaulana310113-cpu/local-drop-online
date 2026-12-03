@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LocalDrop</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--fg:#17202a;--mut:#667085;--line:#e4e7ec;--pri:#0f9d8a;--on:#fff;--err:#d92d20}
+@media(prefers-color-scheme:dark){:root{--bg:#0e1116;--card:#171b22;--fg:#e7eaee;--mut:#98a2b3;--line:#2a313c;--pri:#2dd4bf;--on:#06201c;--err:#f97066}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+.w{max-width:720px;margin:0 auto;padding:16px 16px 48px}
+h1{font-size:22px;margin:0}h2{font-size:16px;margin:24px 0 8px}
+.m{color:var(--mut)}.s{font-size:13px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin-bottom:10px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
+.dev{text-align:center;cursor:pointer;margin:0}.dev b{display:block}.dev .ic{font-size:32px}
+.btn{border:0;background:var(--pri);color:var(--on);padding:8px 14px;border-radius:10px;font:inherit;font-weight:600;cursor:pointer}
+.btn.g{background:transparent;color:var(--fg);border:1px solid var(--line)}
+.row{display:flex;gap:8px;align-items:center;justify-content:space-between}
+.bar{height:8px;background:var(--line);border-radius:4px;overflow:hidden;margin:8px 0}
+.bar i{display:block;height:100%;width:0;background:var(--pri)}
+.fail{border-color:var(--err)}
+dialog{border:1px solid var(--line);border-radius:14px;background:var(--card);color:var(--fg);max-width:420px;width:90%}
+dialog ul{padding-left:18px}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<div class="w">
+  <div class="row"><h1>LocalDrop</h1><span id="me" class="m s"></span></div>
+  <p class="m s">Buka website ini di perangkat lain yang tersambung ke Wi-Fi/hotspot yang sama. Perangkat muncul otomatis, dan file dikirim langsung antar-perangkat (peer-to-peer), tanpa lewat server.</p>
+
+  <h2>Perangkat di jaringan ini</h2>
+  <div id="peers" class="grid"></div>
+  <p id="none" class="m">Mencari perangkat…</p>
+
+  <h2>Transfer</h2>
+  <div id="trs"></div>
+</div>
+
+<input id="pick" type="file" multiple hidden>
+<input id="pickDir" type="file" webkitdirectory hidden>
+<dialog id="ask">
+  <h3 id="askT" style="margin-top:0"></h3>
+  <ul id="askL"></ul>
+  <div class="row"><button id="no" class="btn g">Tolak</button><button id="yes" class="btn">Terima</button></div>
+</dialog>
+
+<script>
+const $ = s => document.querySelector(s);
+const el = (t, a = {}, ...k) => {
+  const e = document.createElement(t);
+  for (const [n, v] of Object.entries(a)) {
+    if (n === 'class') e.className = v;
+    else if (n.startsWith('on')) e.addEventListener(n.slice(2), v);
+    else e.setAttribute(n, v);
+  }
+  for (const c of k.flat()) if (c != null) e.append(c.nodeType ? c : document.createTextNode(String(c)));
+  return e;
+};
+const fmt = b => { const u = ['B', 'KB', 'MB', 'GB', 'TB']; let i = 0; while (b >= 1024 && i < 4) { b /= 1024; i++; } return b.toFixed(i === 0 || b >= 100 ? 0 : 1) + ' ' + u[i]; };
+const mobile = /Android|iPhone|iPad/.test(navigator.userAgent);
+const device = /Android/.test(navigator.userAgent) ? 'Android' : /iPhone|iPad/.test(navigator.userAgent) ? 'iPhone/iPad'
+  : /Linux/.test(navigator.userAgent) ? 'Linux' : /Windows/.test(navigator.userAgent) ? 'Windows' : /Mac/.test(navigator.userAgent) ? 'Mac' : 'Perangkat';
+
+const ADJ = ['Biru', 'Merah', 'Hijau', 'Emas', 'Ungu', 'Jingga'], ANI = ['Kucing', 'Rubah', 'Elang', 'Panda', 'Koala', 'Kuda'];
+let myName = null;
+try { myName = localStorage.getItem('ld_name'); } catch {}
+if (!myName) {
+  myName = ANI[Math.random() * ANI.length | 0] + ' ' + ADJ[Math.random() * ADJ.length | 0];
+  try { localStorage.setItem('ld_name', myName); } catch {}
+}
+$('#me').textContent = 'Anda: ' + myName + ' (' + device + ')';
+
+const CFG = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] };
+const CH = 64 * 1024, BIG = 1 << 20, HIGH = 8 << 20;
+const links = new Map();
+let ws, peers = [], target = null;
+
+/* ---------- signaling & discovery ---------- */
+const signal = (to, data) => ws.send(JSON.stringify({ type: 'signal', to, data }));
+
+function connectWS() {
+  ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host);
+  ws.onopen = () => ws.send(JSON.stringify({ type: 'hello', name: myName, device }));
+  ws.onmessage = e => {
+    const m = JSON.parse(e.data);
+    if (m.type === 'peers') { peers = m.peers; drawPeers(); }
+    else if (m.type === 'signal') onSignal(m.from, m.data).catch(() => {});
+  };
+  ws.onclose = () => { peers = []; drawPeers(); setTimeout(connectWS, 2000); };
+}
+
+function drawPeers() {
+  $('#none').hidden = peers.length > 0;
+  $('#peers').replaceChildren(...peers.map(p => el('div', { class: 'card dev', onclick: () => { target = p.id; $('#pick').click(); } },
+    el('div', { class: 'ic' }, /Android|iPhone/.test(p.device) ? '📱' : '💻'),
+    el('b', {}, p.name),
+    el('span', { class: 'm s' }, p.device),
+    mobile ? null : el('div', {}, el('button', { class: 'btn g', style: 'margin-top:6px', onclick: e => { e.stopPropagation(); target = p.id; $('#pickDir').click(); } }, '📁 Folder')))));
+  for (const [id, l] of links) if (!peers.some(p => p.id === id)) { l.pc.close(); links.delete(id); }
+}
+
+/* ---------- WebRTC ---------- */
+function makeLink(id, initiator) {
+  const pc = new RTCPeerConnection(CFG);
+  const l = { id, pc, dc: null, pend: [], rx: null, tx: null };
+  links.set(id, l);
+  pc.onicecandidate = e => e.candidate && signal(id, { ice: e.candidate });
+  pc.onconnectionstatechange = () => { if (['failed', 'closed'].includes(pc.connectionState)) dropped(l); };
+  if (!initiator) pc.ondatachannel = e => wire(l, e.channel);
+  return l;
+}
+function wire(l, dc) {
+  l.dc = dc;
+  dc.binaryType = 'arraybuffer';
+  dc.bufferedAmountLowThreshold = 1 << 20;
+  dc.onmessage = e => handle(l, e.data);
+  dc.onclose = () => dropped(l);
+}
+function dropped(l) { for (const t of [l.rx && l.rx.tr, l.tx && l.tx.tr]) if (t && t.state === 'run') t.fail('Koneksi terputus'); }
+
+function connect(id) {
+  return new Promise(async (res, rej) => {
+    const l = makeLink(id, true), dc = l.pc.createDataChannel('f');
+    wire(l, dc);
+    const to = setTimeout(() => rej(new Error('Gagal menyambung. Pastikan satu jaringan dan "AP isolation" di router mati.')), 15000);
+    dc.onopen = () => { clearTimeout(to); res(l); };
+    try { await l.pc.setLocalDescription(await l.pc.createOffer()); signal(id, { sdp: l.pc.localDescription }); }
+    catch (e) { rej(e); }
+  });
+}
+
+async function onSignal(from, d) {
+  let l = links.get(from);
+  const flush = async () => { for (const c of l.pend.splice(0)) await l.pc.addIceCandidate(c).catch(() => {}); };
+  if (d.sdp && d.sdp.type === 'offer') {
+    if (l) { l.pc.close(); links.delete(from); }
+    l = makeLink(from, false);
+    await l.pc.setRemoteDescription(d.sdp);
+    await l.pc.setLocalDescription(await l.pc.createAnswer());
+    signal(from, { sdp: l.pc.localDescription });
+    await flush();
+  } else if (d.sdp && l) {
+    await l.pc.setRemoteDescription(d.sdp);
+    await flush();
+  } else if (d.ice && l) {
+    if (l.pc.remoteDescription) await l.pc.addIceCandidate(d.ice).catch(() => {});
+    else l.pend.push(d.ice);
+  }
+}
+
+/* ---------- UI transfer ---------- */
+function newTr(title, total) {
+  const t = { total, done: 0, speed: 0, state: 'run', name: '', started: false, cancelled: false, link: null };
+  let lb = 0, lt = performance.now();
+  const st = el('div', { class: 'm s' }, 'Menunggu…'), fill = el('i'), L = el('span'), R = el('b');
+  const x = el('button', { class: 'btn g', onclick: () => {
+    if (t.state !== 'run') return;
+    t.cancelled = true;
+    try { t.link.dc.send('{"t":"cancel"}'); } catch {}
+    t.fail('Dibatalkan');
+  } }, 'Batal');
+  const box = el('div', { class: 'card' }, el('div', { class: 'row' }, el('b', {}, title + ' • ' + fmt(total)), x), st,
+    el('div', { class: 'bar' }, fill), el('div', { class: 'row s' }, L, R));
+  $('#trs').prepend(box);
+  const draw = () => {
+    fill.style.width = (t.state === 'done' ? 100 : total ? Math.min(100, t.done / total * 100) : 0) + '%';
+    if (t.state === 'run' && t.started) { st.textContent = t.name; L.textContent = fmt(t.done) + ' / ' + fmt(total); R.textContent = (t.speed / 1048576).toFixed(1) + ' MB/s'; }
+  };
+  const iv = setInterval(() => {
+    const n = performance.now(), dt = (n - lt) / 1000;
+    if (dt > 0) { const i = (t.done - lb) / dt; t.speed = t.speed ? t.speed * .6 + i * .4 : i; lb = t.done; lt = n; }
+    draw();
+  }, 400);
+  const end = (s, m, c) => { if (t.state !== 'run') return; t.state = s; clearInterval(iv); x.remove(); R.textContent = ''; st.textContent = m; if (c) box.classList.add(c); draw(); };
+  t.msg = m => { st.textContent = m; };
+  t.fail = m => end('failed', m, 'fail');
+  t.finish = m => end('done', m);
+  return t;
+}
+
+/* ---------- kirim ---------- */
+for (const id of ['#pick', '#pickDir']) $(id).onchange = e => { startSend(target, e.target.files); e.target.value = ''; };
+
+async function startSend(id, files) {
+  files = [...files];
+  if (!files.length) return;
+  const tr = newTr('Kirim ke ' + ((peers.find(p => p.id === id) || {}).name || 'perangkat'), files.reduce((a, f) => a + f.size, 0));
+  try {
+    let l = links.get(id);
+    if (!l || !l.dc || l.dc.readyState !== 'open') { tr.msg('Menyambung…'); l = await connect(id); }
+    tr.link = l;
+    l.tx = { files, tr };
+    tr.msg('Menunggu persetujuan…');
+    l.dc.send(JSON.stringify({ t: 'offer', from: myName, files: files.map(f => ({ name: f.name, size: f.size, rel: f.webkitRelativePath || '' })) }));
+  } catch (e) { tr.fail(e.message); }
+}
+
+const lowWait = dc => new Promise(r => { dc.addEventListener('bufferedamountlow', r, { once: true }); dc.addEventListener('close', r, { once: true }); });
+
+async function sendAll(l) {
+  const { files, tr } = l.tx, dc = l.dc;
+  tr.started = true;
+  for (let i = 0; i < files.length && !tr.cancelled; i++) {
+    const f = files[i];
+    tr.name = (i + 1) + '/' + files.length + ' • ' + (f.webkitRelativePath || f.name);
+    dc.send(JSON.stringify({ t: 'start', i }));
+    for (let off = 0; off < f.size && !tr.cancelled; off += BIG) {
+      const buf = await f.slice(off, off + BIG).arrayBuffer();
+      for (let p = 0; p < buf.byteLength; p += CH) {
+        if (dc.bufferedAmount > HIGH) await lowWait(dc);
+        if (dc.readyState !== 'open') throw new Error('Koneksi terputus');
+        const n = Math.min(CH, buf.byteLength - p);
+        dc.send(new Uint8Array(buf, p, n));
+        tr.done += n;
+      }
+    }
+    dc.send(JSON.stringify({ t: 'end', i }));
+  }
+  if (!tr.cancelled) dc.send('{"t":"fin"}');
+}
+
+/* ---------- terima ---------- */
+function askAccept(l, m) {
+  const dlg = $('#ask');
+  if (dlg.open) return l.dc.send('{"t":"reject"}');
+  const total = m.files.reduce((a, f) => a + f.size, 0);
+  $('#askT').textContent = m.from + ' ingin mengirim ' + m.files.length + ' file (' + fmt(total) + ')';
+  $('#askL').replaceChildren(...m.files.slice(0, 6).map(f => el('li', {}, f.rel || f.name)),
+    m.files.length > 6 ? el('li', {}, '… dan ' + (m.files.length - 6) + ' lainnya') : '');
+  dlg.showModal();
+  try {
+    const c = new (window.AudioContext || window.webkitAudioContext)(), o = c.createOscillator();
+    o.connect(c.destination); o.frequency.value = 880; o.start(); setTimeout(() => { o.stop(); c.close(); }, 180);
+  } catch {}
+  $('#no').onclick = () => { dlg.close(); l.dc.send('{"t":"reject"}'); };
+  $('#yes').onclick = async () => {
+    dlg.close();
+    let dir = null; // Chrome/Edge desktop (HTTPS): simpan langsung ke folder pilihan, tanpa batas RAM
+    if (window.showDirectoryPicker) { try { dir = await window.showDirectoryPicker({ mode: 'readwrite' }); } catch {} }
+    const tr = newTr('Terima dari ' + m.from, total);
+    tr.link = l; tr.started = true;
+    l.rx = { files: m.files, dir, q: Promise.resolve(), tr, sink: null };
+    l.dc.send('{"t":"accept"}');
+  };
+}
+
+async function openSink(rx, i) {
+  const f = rx.files[i];
+  const parts = (f.rel || f.name).split('/').map(s => s.replace(/[\\:*?"<>|]/g, '_')).filter(s => s && s !== '.' && s !== '..');
+  const name = parts.pop() || 'file';
+  rx.tr.name = (i + 1) + '/' + rx.files.length + ' • ' + (f.rel || f.name);
+  if (rx.dir) {
+    let d = rx.dir;
+    for (const s of parts) d = await d.getDirectoryHandle(s, { create: true });
+    const w = await (await d.getFileHandle(name, { create: true })).createWritable();
+    rx.sink = { write: b => w.write(b), close: () => w.close() };
+  } else { // fallback (Android/Firefox/HTTP): kumpulkan di memori lalu unduh
+    const chunks = [];
+    rx.sink = {
+      write: b => { chunks.push(b); },
+      close: () => {
+        const a = el('a', { href: URL.createObjectURL(new Blob(chunks)), download: name });
+        document.body.append(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+      }
+    };
+  }
+}
+
+/* ---------- protokol DataChannel ---------- */
+function handle(l, data) {
+  const rx = l.rx;
+  if (typeof data !== 'string') { // potongan data file
+    if (!rx || rx.tr.cancelled) return;
+    rx.tr.done += data.byteLength;
+    rx.q = rx.q.then(() => rx.sink.write(data)).catch(e => rx.tr.fail('Gagal menulis file: ' + e.message));
+    return;
+  }
+  const m = JSON.parse(data);
+  if (m.t === 'offer') askAccept(l, m);
+  else if (m.t === 'accept') sendAll(l).catch(e => l.tx.tr.fail(e.message));
+  else if (m.t === 'reject') l.tx.tr.fail('Ditolak oleh penerima');
+  else if (m.t === 'start' && rx) rx.q = rx.q.then(() => openSink(rx, m.i)).catch(e => rx.tr.fail(e.message));
+  else if (m.t === 'end' && rx) rx.q = rx.q.then(() => rx.sink.close()).catch(e => rx.tr.fail(e.message));
+  else if (m.t === 'fin' && rx) rx.q = rx.q.then(() => { rx.tr.finish('Selesai • ' + rx.files.length + ' file diterima'); l.dc.send('{"t":"ack"}'); });
+  else if (m.t === 'ack' && l.tx) l.tx.tr.finish('Selesai • ' + l.tx.files.length + ' file terkirim');
+  else if (m.t === 'cancel') for (const t of [rx && rx.tr, l.tx && l.tx.tr]) if (t && t.state === 'run') { t.cancelled = true; t.fail('Dibatalkan oleh perangkat lain'); }
+}
+
+connectWS();
+</script>
+</body>
+</html>
